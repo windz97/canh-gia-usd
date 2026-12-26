@@ -1,0 +1,161 @@
+name: Canh gia USD Techcombank
+
+on:
+  schedule:
+    - cron: "2-59/5 * * * *"   # khoảng 5 phút một lần
+  workflow_dispatch:            # nút Run workflow để chạy thử
+
+permissions: {}
+
+concurrency:
+  group: canh-gia-usd
+
+jobs:
+  canh-gia:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - name: Lay trang thai lan truoc
+        uses: actions/cache/restore@v6
+        with:
+          path: state.json
+          key: state-${{ github.run_id }}-${{ github.run_attempt }}
+          restore-keys: state-
+
+      - name: Kiem tra gia
+        id: check
+        shell: bash
+        env:
+          TELEGRAM_TOKEN: ${{ secrets.TELEGRAM_TOKEN }}
+          TELEGRAM_CHAT_ID: ${{ secrets.TELEGRAM_CHAT_ID }}
+          GIA_BAN: ${{ secrets.GIA_BAN }}
+          CHAY_TAY: ${{ github.event_name == 'workflow_dispatch' }}
+        run: |
+          cat > bot.py <<'PYTHON'
+          import json, os, re, sys, urllib.request
+
+          URL = ("https://techcombank.com/content/techcombank/web/vn/vi/cong-cu-tien-ich/"
+                 "ty-gia/_jcr_content.exchange-rates.integration.json")
+          TRANG = "https://techcombank.com/cong-cu-tien-ich/ty-gia"
+          TOKEN = os.environ.get("TELEGRAM_TOKEN", "").strip()
+          CHAT = os.environ.get("TELEGRAM_CHAT_ID", "").strip()
+          CHAY_TAY = os.environ.get("CHAY_TAY") == "true"
+          LOI_TOI_DA = 6  # lỗi liên tiếp chừng này lần thì báo một tin
+
+          def goi(url, data=None):
+              headers = {"User-Agent": "canh-gia-usd/1.0", "Accept": "application/json"}
+              if data is not None:
+                  data = json.dumps(data).encode()
+                  headers["Content-Type"] = "application/json"
+              req = urllib.request.Request(url, data=data, headers=headers)
+              with urllib.request.urlopen(req, timeout=20) as r:
+                  return json.load(r)
+
+          def telegram(method, **data):
+              # Không in lỗi gốc để token không bao giờ lọt ra log
+              try:
+                  return goi(f"https://api.telegram.org/bot{TOKEN}/{method}", data)["result"]
+              except Exception as e:
+                  sys.exit(f"Lỗi Telegram ({type(e).__name__}): xem lại TELEGRAM_TOKEN và TELEGRAM_CHAT_ID")
+
+          def nhan(text, chat=None):
+              telegram("sendMessage", chat_id=chat or CHAT, text=text)
+
+          def so(x):
+              # Hiểu cả 26300, 26.300, 26,300 và 26,300.00
+              s = re.sub(r"[.,](?=\d{3}(\D|$))", "", str(x or "").strip()).replace(",", ".")
+              try:
+                  return float(s)
+              except ValueError:
+                  return 0.0
+
+          def tien(x):
+              return f"{x:,.0f}".replace(",", ".") + "đ"
+
+          def cac_dong(x):
+              if isinstance(x, dict):
+                  if "bidRateCK" in x:
+                      yield x
+                  for v in x.values():
+                      yield from cac_dong(v)
+              elif isinstance(x, list):
+                  for v in x:
+                      yield from cac_dong(v)
+
+          def lay_gia():
+              gia = []
+              for d in cac_dong(goi(URL)):
+                  ten = f"{d.get('label', '')} {d.get('sourceCurrency', '')}"
+                  if re.search(r"\bUSD\b", ten):
+                      gia.append(so(d["bidRateCK"]))
+              gia = [g for g in gia if 15000 < g < 60000]
+              if not gia:
+                  raise ValueError("không thấy giá USD mua chuyển khoản")
+              return max(gia)
+
+          def main():
+              if not CHAY_TAY and not (TOKEN and CHAT and os.environ.get("GIA_BAN")):
+                  print("Chưa cài đủ secret, bỏ qua lượt này")
+                  return
+              if not TOKEN:
+                  sys.exit("Chưa có secret TELEGRAM_TOKEN")
+              if not CHAT:
+                  ds = {u["message"]["chat"]["id"] for u in telegram("getUpdates")
+                        if u.get("message", {}).get("chat", {}).get("type") == "private"}
+                  for c in ds:
+                      nhan(f"Chat ID của m là: {c}\nLưu số này vào secret TELEGRAM_CHAT_ID.", c)
+                  sys.exit("Chưa có TELEGRAM_CHAT_ID. " + ("Bot vừa nhắn số đó cho m." if ds
+                           else "Nhắn cho bot một tin rồi chạy lại."))
+              muc = so(os.environ.get("GIA_BAN"))
+              if not 15000 < muc < 60000:
+                  sys.exit("Secret GIA_BAN chưa có hoặc sai, ví dụ đúng: 26300")
+
+              try:
+                  with open("state.json") as f:
+                      cu = json.load(f)
+              except (OSError, ValueError):
+                  cu = {}
+              moi = {"da_bao": cu.get("da_bao", False), "loi": 0, "bao_loi": False}
+
+              try:
+                  gia = lay_gia()
+              except Exception as e:
+                  ly_do = f"{type(e).__name__}: {e}"[:200]
+                  print("Không lấy được giá:", ly_do)
+                  if CHAY_TAY:
+                      nhan(f"⚠️ Telegram chạy tốt nhưng không lấy được giá Techcombank.\n{ly_do}")
+                      sys.exit(1)
+                  moi["loi"] = min(cu.get("loi", 0) + 1, LOI_TOI_DA)
+                  moi["bao_loi"] = cu.get("bao_loi", False)
+                  if moi["loi"] >= LOI_TOI_DA and not moi["bao_loi"]:
+                      nhan(f"⚠️ Bot không lấy được giá {LOI_TOI_DA} lần liên tiếp nên đang KHÔNG canh được.\n{ly_do}")
+                      moi["bao_loi"] = True
+              else:
+                  print("Đã lấy được giá")
+                  if cu.get("bao_loi"):
+                      nhan("✅ Bot lấy lại được giá, canh tiếp.")
+                  dat = gia >= muc
+                  if dat and (CHAY_TAY or not moi["da_bao"]):
+                      nhan(f"💵 USD chạm giá!\nTechcombank mua chuyển khoản: {tien(gia)}\n"
+                           f"Giá m đặt: {tien(muc)}\nXem lại giá trong app trước khi bán.\n{TRANG}")
+                  elif CHAY_TAY:
+                      nhan(f"✅ Bot chạy tốt.\nTechcombank mua chuyển khoản: {tien(gia)}\n"
+                           f"Giá m đặt: {tien(muc)}, chưa tới.")
+                  moi["da_bao"] = dat
+
+              if moi != cu:
+                  with open("state.json", "w") as f:
+                      json.dump(moi, f)
+                  with open(os.environ["GITHUB_OUTPUT"], "a") as f:
+                      f.write("doi=true\n")
+
+          main()
+          PYTHON
+          python3 bot.py
+
+      - name: Luu trang thai
+        if: steps.check.outputs.doi == 'true'
+        uses: actions/cache/save@v6
+        with:
+          path: state.json
+          key: state-${{ github.run_id }}-${{ github.run_attempt }}
