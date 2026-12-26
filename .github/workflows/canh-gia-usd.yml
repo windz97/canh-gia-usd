@@ -32,7 +32,7 @@ jobs:
           CHAY_TAY: ${{ github.event_name == 'workflow_dispatch' }}
         run: |
           cat > bot.py <<'PYTHON'
-          import json, os, re, sys, urllib.request
+          import datetime, json, os, re, sys, urllib.request
 
           URL = ("https://techcombank.com/content/techcombank/web/vn/vi/cong-cu-tien-ich/"
                  "ty-gia/_jcr_content.exchange-rates.integration.json")
@@ -41,6 +41,7 @@ jobs:
           CHAT = os.environ.get("TELEGRAM_CHAT_ID", "").strip()
           CHAY_TAY = os.environ.get("CHAY_TAY") == "true"
           LOI_TOI_DA = 6  # lỗi liên tiếp chừng này lần thì báo một tin
+          GIO_BAO = 17    # sau giờ này (giờ VN), hôm nào chưa báo gì thì nhắn một tin
 
           def goi(url, data=None):
               headers = {"User-Agent": "canh-gia-usd/1.0", "Accept": "application/json"}
@@ -115,7 +116,8 @@ jobs:
                       cu = json.load(f)
               except (OSError, ValueError):
                   cu = {}
-              moi = {"da_bao": cu.get("da_bao", False), "loi": 0, "bao_loi": False}
+              moi = {"da_bao": cu.get("da_bao", False), "loi": 0, "bao_loi": False,
+                     "ngay": cu.get("ngay", "")}
 
               try:
                   gia = lay_gia()
@@ -134,13 +136,20 @@ jobs:
                   print("Đã lấy được giá")
                   if cu.get("bao_loi"):
                       nhan("✅ Bot lấy lại được giá, canh tiếp.")
+                  gio = datetime.datetime.now(datetime.timezone(datetime.timedelta(hours=7)))
+                  hom_nay = gio.strftime("%Y-%m-%d")
                   dat = gia >= muc
                   if dat and (CHAY_TAY or not moi["da_bao"]):
                       nhan(f"💵 USD chạm giá!\nTechcombank mua chuyển khoản: {tien(gia)}\n"
                            f"Giá m đặt: {tien(muc)}\nXem lại giá trong app trước khi bán.\n{TRANG}")
+                      moi["ngay"] = hom_nay
                   elif CHAY_TAY:
                       nhan(f"✅ Bot chạy tốt.\nTechcombank mua chuyển khoản: {tien(gia)}\n"
                            f"Giá m đặt: {tien(muc)}, chưa tới.")
+                  elif gio.hour >= GIO_BAO and moi["ngay"] != hom_nay:
+                      nhan(f"📋 {gio:%d/%m}: bot vẫn đang canh.\nTechcombank mua chuyển khoản: {tien(gia)}\n"
+                           f"Giá m đặt: {tien(muc)}, " + ("giá vẫn đang trên mức này." if dat else "chưa tới."))
+                      moi["ngay"] = hom_nay
                   moi["da_bao"] = dat
 
               if moi != cu:
